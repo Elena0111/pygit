@@ -2,27 +2,39 @@
 import argparse, collections, difflib, enum, hashlib, operator, os, stat
 import struct, sys, time, urllib.request, zlib
 
+IndexEntry = collections.namedtuple('IndexEntry', [
+        'ctime_s', 'ctime_n', 'mtime_s', 'mtime_n', 'dev', 'ino', 'mode', 'uid',
+        'gid', 'size', 'sha1', 'flags', 'path',
+])
+
 class GitModel:
 #supports a single linear branch
 
-    def read_file(path):
+
+  
+    def __init__(self, repo="."):
+        self.repo = repo
+        self.git = os.path.join(repo, ".git")
+
+
+    def read_file(self, path):
         with open(path, 'rb') as f:
             return f.read()
 
-    def write_file(path, data):
+    def write_file(self, path, data):
         """Write data bytes to file at given path."""
         with open(path, 'wb') as f:
             f.write(data)
 
-    def init(repo):
-        os.mkdir(repo)
-        os.mkdir(os.path.join(repo, '.git'))
+    def init(self):
+        os.mkdir(self.repo)
+        os.mkdir(os.path.join(self.repo, '.git'))
         for name in ['objects', 'refs', 'refs/heads']:
-            os.mkdir(os.path.join(repo, '.git', name))
-        write_file(os.path.join(repo, '.git', 'HEAD'), b'ref: refs/heads/master')
-        print('initialized empty repository: {}'.format(repo))
+            os.mkdir(os.path.join(self.repo, '.git', name))
+        self.write_file(os.path.join(self,self.repo, '.git', 'HEAD'), b'ref: refs/heads/master')
+        print('initialized empty repository: {}'.format(self.repo))
 
-    def hash_object(data, obj_type, write=True):
+    def hash_object(self, data, obj_type, write=True):
         header = '{} {}'.format(obj_type, len(data)).encode()
         full_data = header + b'\x00'+data
         sha1=hashlib.sha1(full_data).hexdigest()
@@ -30,12 +42,12 @@ class GitModel:
             path=os.path.join('.git', 'objects', sha1[:2], sha1[2:])
             if not os.path.exists(path):
                 os.makedirs(os.path.dirname(path), exist_ok=True)
-                write_file(path, zlib.compress(full_data))
+                self.write_file(path, zlib.compress(full_data))
         return sha1
 
-    def read_index():
+    def read_index(self):
         try:
-            data=read_file(os.path.join('.git', 'index'))
+            data=self.read_file(os.path.join('.git', 'index'))
         except FileNotFoundError:
             return []
         digest = hashlib.sha1(data[:-20]).digest()
@@ -60,19 +72,19 @@ class GitModel:
         assert len(entries) == num_entries
         return entries
 
-    def write_tree():
+    def write_tree(self):
         tree_entries = []
-        for entry in read_index():
+        for entry in self.read_index():
             assert '/' not in entry.path, \
                 'currently only supports a single, top-level directory'
             mode_path='{:o} {}'.format(entry.mode, entry.path).encode()
             tree_entry=mode_path+b'\x00'+entry.sha1
             tree_entries.append(tree_entry)
-        return hash_object(b''.join(tree_entries),'tree')
+        return self.hash_object(b''.join(tree_entries),'tree')
         
-    def commit(message, author):
-        tree=write_tree()
-        parent=get_local_master_hash()
+    def commit(self, message, author):
+        tree=self.write_tree()
+        parent=self.get_local_master_hash()
         timestamp=int(time.mktime(time.localtime()))
         utc_offset=-time.timezone
         author_time='{} {}{:02}{:02}'.format(
@@ -89,9 +101,9 @@ class GitModel:
         lines.append(message)
         lines.append('')
         data='\n'.join(lines).encode()
-        sha1=hash_object(data, 'commit')
+        sha1=self.hash_object(data, 'commit')
         master_path=os.path.join('.git','refs','heads', 'master')
-        write_file(master_path,(sha1+'\n').encode())
+        self.write_file(master_path,(sha1+'\n').encode())
         print('committed to master: {:7}'.format(sha1))
         return sha1
 
@@ -175,13 +187,13 @@ class GitModel:
                     len(objects), sha1_prefix))
         return os.path.join(obj_dir, objects[0])
 
-    def read_object(sha1_prefix):
+    def read_object(self,sha1_prefix):
         """Read object with given SHA-1 prefix and return tuple of
         (object_type, data_bytes), or raise ValueError if not found.
         """
-        path = find_object(sha1_prefix)
+        path = self.find_object(sha1_prefix)
         #git objects are compressed
-        full_data = zlib.decompress(read_file(path))
+        full_data = zlib.decompress(self.read_file(path))
         #git seprates the header and the content with a null byte
         nul_index = full_data.index(b'\x00')
         header = full_data[:nul_index]
@@ -194,7 +206,7 @@ class GitModel:
         return (obj_type, data)
 
 
-    def read_tree(sha1=None, data=None):
+    def read_tree(self, sha1=None, data=None):
         """Read tree object with given SHA-1 (hex string) or data, and return list
         of (mode, path, sha1) tuples.
         """
@@ -223,7 +235,7 @@ class GitModel:
             i = end + 1 + 20
         return entries
 
-    def find_tree_objects(tree_sha1):
+    def find_tree_objects(self, tree_sha1):
         """Return set of SHA-1 hashes of all objects in this tree
         (recursively), including the hash of the tree itself.
         """
@@ -237,14 +249,14 @@ class GitModel:
                 objects.add(child_sha1)
         return objects
 
-    def find_commit_objects(commit_sha1):
+    def find_commit_objects(self, commit_sha1):
         """Return set of SHA-1 hashes of all objects in this commit
         (recursively), its tree, its parents, and the hash of the commit
         itself.
         """
         objects = {commit_sha1}
         #returns object type and content
-        obj_type, commit = read_object(commit_sha1)
+        obj_type, commit = self.read_object(commit_sha1)
         assert obj_type == 'commit'
         lines = commit.decode().splitlines()
         tree = None
@@ -252,10 +264,10 @@ class GitModel:
             if line.startswith('tree '):
                 tree = line[5:45]
                 break
-        objects.update(find_tree_objects(tree))
+        objects.update(self.find_tree_objects(tree))
         #the hash starts from index 7
         parents = (l[7:47] for l in lines if l.startswith('parent '))
         
         for parent in parents:
-            objects.update(find_commit_objects(parent))
+            objects.update(self.find_commit_objects(parent))
         return objects
