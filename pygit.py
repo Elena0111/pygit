@@ -133,17 +133,95 @@ def http_request(url, username, password, data=None):
     return f.read()
 
 def get_remote_master_hash(git_url, username, password):
-    """Get commit hash of remote master branch, return SHA-1 hex string or
+    """Get commit hash that the remote master branch currently points to, return SHA-1 hex string or
     None if no remote commits.
     """
+    #Special endpoint, tells what branches it currently has
     url = git_url + '/info/refs?service=git-receive-pack'
     response = http_request(url, username, password)
+    #It parses Git's pkt-line format
     lines = extract_lines(response)
+    #The protocol always starts with:
     assert lines[0] == b'# service=git-receive-pack\n'
     assert lines[1] == b''
+    #It means the remote repository is empty
     if lines[2][:40] == b'0' * 40:
         return None
+    
     master_sha1, master_ref = lines[2].split(b'\x00')[0].split()
     assert master_ref == b'refs/heads/master'
     assert len(master_sha1) == 40
     return master_sha1.decode()
+
+def find_object(sha1_prefix):
+    """Find object with given SHA-1 prefix and return path to object, or raise ValueError if there are no objects or multiple objects
+    with this prefix.
+    """
+    #the first 2 characters determine the directory
+    if len(sha1_prefix) < 2:
+        raise ValueError('hash prefix must be 2 or more characters')
+    obj_dir = os.path.join('.git', 'objects', sha1_prefix[:2])
+    #the remaining part of the prefix
+    rest = sha1_prefix[2:]
+    objects = []
+    for name in os.listdir(obj_dir):
+        if name.startswith(rest):
+            objects.append(name)
+    if not objects:
+        raise ValueError('object {!r} not found'.format(sha1_prefix))
+    if len(objects) >= 2:
+        raise ValueError('multiple objects ({}) with prefix {!r}'.format(
+                len(objects), sha1_prefix))
+    return os.path.join(obj_dir, objects[0])
+
+def read_object(sha1_prefix):
+    """Read object with given SHA-1 prefix and return tuple of
+    (object_type, data_bytes), or raise ValueError if not found.
+    """
+    path = find_object(sha1_prefix)
+    full_data = zlib.decompress(read_file(path))
+    nul_index = full_data.index(b'\x00')
+    header = full_data[:nul_index]
+    obj_type, size_str = header.decode().split()
+    size = int(size_str)
+    data = full_data[nul_index + 1:]
+    assert size == len(data), 'expected size {}, got {} bytes'.format(
+            size, len(data))
+    return (obj_type, data)
+
+
+def read_tree(sha1=None, data=None):
+    """Read tree object with given SHA-1 (hex string) or data, and return list
+    of (mode, path, sha1) tuples.
+    """
+    if sha1 is not None:
+        obj_type, data = read_object(sha1)
+        assert obj_type == 'tree'
+    elif data is None:
+        raise TypeError('must specify "sha1" or "data"')
+    i = 0
+    entries = []
+    for _ in range(1000):
+        end = data.find(b'\x00', i)
+        if end == -1:
+            break
+        mode_str, path = data[i:end].decode().split()
+        mode = int(mode_str, 8)
+        digest = data[end + 1:end + 21]
+        entries.append((mode, path, digest.hex()))
+        i = end + 1 + 20
+    return entries
+
+def find_tree_objects(tree_sha1):
+    """Return set of SHA-1 hashes of all objects in this tree
+    (recursively), including the hash of the tree itself.
+    """
+    #the hash of the tree itself must be included
+    objects = {tree_sha1}
+    for mode, _, sha1 in read_tree(sha1=tree_sha1):
+        #if mode is a directory
+        if stat.S_ISDIR(mode):
+            objects.update(find_tree_objects(sha1))
+        else:
+            objects.add(sha1)
+    return objects
